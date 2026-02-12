@@ -1,963 +1,630 @@
-local passes, fails, undefined = 0, 0, 0
-local running = 0
-local reportLines = {}
-local UNC_ENV = {}
-
--- Collect getfenv and setfenv immediately (needed for environment injection)
-if getfenv then UNC_ENV.getfenv = getfenv end
-if setfenv then UNC_ENV.setfenv = setfenv end
-
--- Helper to add to report (also prints to console)
-local function report(line)
-	table.insert(reportLines, line)
-	print(line)
+--// Wait for game to load \\--
+if not game:IsLoaded() then
+    game.Loaded:Wait()
 end
 
-local function getGlobal(path)
-	local value = getfenv(0)
+--// Variables \\--
+local BridgeURL = getgenv().BridgeURL or ... or "localhost:16384"
 
-	while value ~= nil and path ~= "" do
-		local name, nextValue = string.match(path, "^([^.]+)%.?(.*)$")
-		value = value[name]
-		path = nextValue
-	end
+--// Cache core functions in executor environment \\--
+-- These might not be available in loadstring'd code
+local task_spawn = task.spawn or spawn
+local task_wait = task.wait or wait
+local string_format = string.format
+local typeof = typeof
+local tostring = tostring
+local pcall = pcall
+local xpcall = xpcall
 
-	return value
+--// Load UNC Environment \\--
+print("[Connector] Loading UNC environment...")
+local UNC = loadstring(game:HttpGet("https://raw.githubusercontent.com/blizzarddddsdds/UncLoader/refs/heads/main/UncEvnv121"))()
+if UNC then
+    print("[Connector] UNC loaded: " .. UNC.rate .. "% success rate")
+    print("[Connector] Passes: " .. UNC.passes .. " | Fails: " .. UNC.fails)
+
+    -- Count available functions
+    local count = 0
+    for _ in pairs(UNC.env) do
+        count += 1
+    end
+    print("[Connector] Available UNC functions: " .. count)
+else
+    warn("[Connector] Failed to load UNC environment")
 end
-
--- Collect a function into UNC_ENV
-local function collect(name)
-	local fn = getGlobal(name)
-	if fn ~= nil then
-		UNC_ENV[name] = fn
-	end
-end
-
--- Collect nested function (e.g., "crypt.base64encode")
-local function collectNested(parent, name)
-	local parentTbl = getGlobal(parent)
-	if parentTbl and parentTbl[name] then
-		if not UNC_ENV[parent] then
-			UNC_ENV[parent] = {}
-		end
-		UNC_ENV[parent][name] = parentTbl[name]
-	end
-end
-
-local function test(name, aliases, callback)
-	running += 1
-
-	task.spawn(function()
-		-- Always try to collect the function
-		collect(name)
-
-		if not callback then
-			report("⏸️ " .. name)
-		elseif not getGlobal(name) then
-			fails += 1
-			report("⛔ " .. name)
-		else
-			local success, message = pcall(callback)
-
-			if success then
-				passes += 1
-				report("✅ " .. name .. (message and " • " .. message or ""))
-			else
-				fails += 1
-				report("⛔ " .. name .. " failed: " .. message)
-			end
-		end
-
-		local undefinedAliases = {}
-
-		for _, alias in ipairs(aliases) do
-			if getGlobal(alias) == nil then
-				table.insert(undefinedAliases, alias)
-			end
-		end
-
-		if #undefinedAliases > 0 then
-			undefined += 1
-			report("⚠️ " .. table.concat(undefinedAliases, ", "))
-		end
-
-		running -= 1
-	end)
-end
-
--- Header and summary
-
-report("\n")
-report("UNC Environment Loader")
-report("✅ - Pass, ⛔ - Fail, ⏸️ - No test, ⚠️ - Missing aliases\n")
-
-task.defer(function()
-	repeat task.wait() until running == 0
-
-	local rate = math.round(passes / (passes + fails) * 100)
-	local outOf = passes .. " out of " .. (passes + fails)
-
-	report("\n")
-	report("UNC Summary")
-	report("✅ Tested with a " .. rate .. "% success rate (" .. outOf .. ")")
-	report("⛔ " .. fails .. " tests failed")
-	report("⚠️ " .. undefined .. " globals are missing aliases")
-end)
-
--- Cache
-
-test("cache.invalidate", {}, function()
-	local container = Instance.new("Folder")
-	local part = Instance.new("Part", container)
-	cache.invalidate(container:FindFirstChild("Part"))
-	assert(part ~= container:FindFirstChild("Part"), "Reference `part` could not be invalidated")
-	collectNested("cache", "invalidate")
-end)
-
-test("cache.iscached", {}, function()
-	local part = Instance.new("Part")
-	assert(cache.iscached(part), "Part should be cached")
-	cache.invalidate(part)
-	assert(not cache.iscached(part), "Part should not be cached")
-	collectNested("cache", "iscached")
-end)
-
-test("cache.replace", {}, function()
-	local part = Instance.new("Part")
-	local fire = Instance.new("Fire")
-	cache.replace(part, fire)
-	assert(part ~= fire, "Part was not replaced with Fire")
-	collectNested("cache", "replace")
-end)
-
-test("cloneref", {}, function()
-	local part = Instance.new("Part")
-	local clone = cloneref(part)
-	assert(part ~= clone, "Clone should not be equal to original")
-	clone.Name = "Test"
-	assert(part.Name == "Test", "Clone should have updated the original")
-end)
-
-test("compareinstances", {}, function()
-	local part = Instance.new("Part")
-	local clone = cloneref(part)
-	assert(part ~= clone, "Clone should not be equal to original")
-	assert(compareinstances(part, clone), "Clone should be equal to original when using compareinstances()")
-end)
-
--- Closures
-
-local function shallowEqual(t1, t2)
-	if t1 == t2 then
-		return true
-	end
-
-	local UNIQUE_TYPES = {
-		["function"] = true,
-		["table"] = true,
-		["userdata"] = true,
-		["thread"] = true,
-	}
-
-	for k, v in pairs(t1) do
-		if UNIQUE_TYPES[type(v)] then
-			if type(t2[k]) ~= type(v) then
-				return false
-			end
-		elseif t2[k] ~= v then
-			return false
-		end
-	end
-
-	for k, v in pairs(t2) do
-		if UNIQUE_TYPES[type(v)] then
-			if type(t2[k]) ~= type(v) then
-				return false
-			end
-		elseif t1[k] ~= v then
-			return false
-		end
-	end
-
-	return true
-end
-
-test("checkcaller", {}, function()
-	assert(checkcaller(), "Main scope should return true")
-end)
-
-test("clonefunction", {}, function()
-	local function test()
-		return "success"
-	end
-	local copy = clonefunction(test)
-	assert(test() == copy(), "The clone should return the same value as the original")
-	assert(test ~= copy, "The clone should not be equal to the original")
-end)
-
-test("getcallingscript", {})
-
-test("getscriptclosure", {"getscriptfunction"}, function()
-	local module = game:GetService("CoreGui").RobloxGui.Modules.Common.Constants
-	local constants = getrenv().require(module)
-	local generated = getscriptclosure(module)()
-	assert(constants ~= generated, "Generated module should not match the original")
-	assert(shallowEqual(constants, generated), "Generated constant table should be shallow equal to the original")
-end)
-
-test("hookfunction", {"replaceclosure"}, function()
-	local function test()
-		return true
-	end
-	local ref = hookfunction(test, function()
-		return false
-	end)
-	assert(test() == false, "Function should return false")
-	assert(ref() == true, "Original function should return true")
-	assert(test ~= ref, "Original function should not be same as the reference")
-end)
-
-test("iscclosure", {}, function()
-	assert(iscclosure(print) == true, "Function 'print' should be a C closure")
-	assert(iscclosure(function() end) == false, "Executor function should not be a C closure")
-end)
-
-test("islclosure", {}, function()
-	assert(islclosure(print) == false, "Function 'print' should not be a Lua closure")
-	assert(islclosure(function() end) == true, "Executor function should be a Lua closure")
-end)
-
-test("isexecutorclosure", {"checkclosure", "isourclosure"}, function()
-	assert(isexecutorclosure(isexecutorclosure) == true, "Did not return true for an executor global")
-	assert(isexecutorclosure(newcclosure(function() end)) == true, "Did not return true for an executor C closure")
-	assert(isexecutorclosure(function() end) == true, "Did not return true for an executor Luau closure")
-	assert(isexecutorclosure(print) == false, "Did not return false for a Roblox global")
-end)
-
-test("loadstring", {}, function()
-	local animate = game:GetService("Players").LocalPlayer.Character.Animate
-	local bytecode = getscriptbytecode(animate)
-	local func = loadstring(bytecode)
-	assert(type(func) ~= "function", "Luau bytecode should not be loadable!")
-	assert(assert(loadstring("return ... + 1"))(1) == 2, "Failed to do simple math")
-	assert(type(select(2, loadstring("f"))) == "string", "Loadstring did not return anything for a compiler error")
-end)
-
-test("newcclosure", {}, function()
-	local function test()
-		return true
-	end
-	local testC = newcclosure(test)
-	assert(test() == testC(), "New C closure should return the same value as the original")
-	assert(test ~= testC, "New C closure should not be same as the original")
-	assert(iscclosure(testC), "New C closure should be a C closure")
-end)
-
--- Console
-
-test("rconsoleclear", {"consoleclear"})
-
-test("rconsolecreate", {"consolecreate"})
-
-test("rconsoledestroy", {"consoledestroy"})
-
-test("rconsoleinput", {"consoleinput"})
-
-test("rconsoleprint", {"consoleprint"})
-
-test("rconsolesettitle", {"rconsolename", "consolesettitle"})
-
--- Crypt
-
-test("crypt.base64encode", {"crypt.base64.encode", "crypt.base64_encode", "base64.encode", "base64_encode"}, function()
-	assert(crypt.base64encode("test") == "dGVzdA==", "Base64 encoding failed")
-	collectNested("crypt", "base64encode")
-end)
-
-test("crypt.base64decode", {"crypt.base64.decode", "crypt.base64_decode", "base64.decode", "base64_decode"}, function()
-	assert(crypt.base64decode("dGVzdA==") == "test", "Base64 decoding failed")
-	collectNested("crypt", "base64decode")
-end)
-
-test("crypt.encrypt", {}, function()
-	local key = crypt.generatekey()
-	local encrypted, iv = crypt.encrypt("test", key, nil, "CBC")
-	assert(iv, "crypt.encrypt should return an IV")
-	local decrypted = crypt.decrypt(encrypted, key, iv, "CBC")
-	assert(decrypted == "test", "Failed to decrypt raw string from encrypted data")
-	collectNested("crypt", "encrypt")
-end)
-
-test("crypt.decrypt", {}, function()
-	local key, iv = crypt.generatekey(), crypt.generatekey()
-	local encrypted = crypt.encrypt("test", key, iv, "CBC")
-	local decrypted = crypt.decrypt(encrypted, key, iv, "CBC")
-	assert(decrypted == "test", "Failed to decrypt raw string from encrypted data")
-	collectNested("crypt", "decrypt")
-end)
-
-test("crypt.generatebytes", {}, function()
-	local size = math.random(10, 100)
-	local bytes = crypt.generatebytes(size)
-	assert(#crypt.base64decode(bytes) == size, "The decoded result should be " .. size .. " bytes long (got " .. #crypt.base64decode(bytes) .. " decoded, " .. #bytes .. " raw)")
-	collectNested("crypt", "generatebytes")
-end)
-
-test("crypt.generatekey", {}, function()
-	local key = crypt.generatekey()
-	assert(#crypt.base64decode(key) == 32, "Generated key should be 32 bytes long when decoded")
-	collectNested("crypt", "generatekey")
-end)
-
-test("crypt.hash", {}, function()
-	local algorithms = {'sha1', 'sha384', 'sha512', 'md5', 'sha256', 'sha3-224', 'sha3-256', 'sha3-512'}
-	for _, algorithm in ipairs(algorithms) do
-		local hash = crypt.hash("test", algorithm)
-		assert(hash, "crypt.hash on algorithm '" .. algorithm .. "' should return a hash")
-	end
-	collectNested("crypt", "hash")
-end)
-
---- Debug
-
-test("debug.getconstant", {}, function()
-	local function test()
-		print("Hello, world!")
-	end
-	assert(debug.getconstant(test, 1) == "print", "First constant must be print")
-	assert(debug.getconstant(test, 2) == nil, "Second constant must be nil")
-	assert(debug.getconstant(test, 3) == "Hello, world!", "Third constant must be 'Hello, world!'")
-	collectNested("debug", "getconstant")
-end)
-
-test("debug.getconstants", {}, function()
-	local function test()
-		local num = 5000 .. 50000
-		print("Hello, world!", num, warn)
-	end
-	local constants = debug.getconstants(test)
-	assert(constants[1] == 50000, "First constant must be 50000")
-	assert(constants[2] == "print", "Second constant must be print")
-	assert(constants[3] == nil, "Third constant must be nil")
-	assert(constants[4] == "Hello, world!", "Fourth constant must be 'Hello, world!'")
-	assert(constants[5] == "warn", "Fifth constant must be warn")
-	collectNested("debug", "getconstants")
-end)
-
-test("debug.getinfo", {}, function()
-	local types = {
-		source = "string",
-		short_src = "string",
-		func = "function",
-		what = "string",
-		currentline = "number",
-		name = "string",
-		nups = "number",
-		numparams = "number",
-		is_vararg = "number",
-	}
-	local function test(...)
-		print(...)
-	end
-	local info = debug.getinfo(test)
-	for k, v in pairs(types) do
-		assert(info[k] ~= nil, "Did not return a table with a '" .. k .. "' field")
-		assert(type(info[k]) == v, "Did not return a table with " .. k .. " as a " .. v .. " (got " .. type(info[k]) .. ")")
-	end
-	collectNested("debug", "getinfo")
-end)
-
-test("debug.getproto", {}, function()
-	local function test()
-		local function proto()
-			return true
-		end
-	end
-	local proto = debug.getproto(test, 1, true)[1]
-	local realproto = debug.getproto(test, 1)
-	assert(proto, "Failed to get the inner function")
-	assert(proto() == true, "The inner function did not return anything")
-	if not realproto() then
-		return "Proto return values are disabled on this executor"
-	end
-	collectNested("debug", "getproto")
-end)
-
-test("debug.getprotos", {}, function()
-	local function test()
-		local function _1()
-			return true
-		end
-		local function _2()
-			return true
-		end
-		local function _3()
-			return true
-		end
-	end
-	for i in ipairs(debug.getprotos(test)) do
-		local proto = debug.getproto(test, i, true)[1]
-		local realproto = debug.getproto(test, i)
-		assert(proto(), "Failed to get inner function " .. i)
-		if not realproto() then
-			return "Proto return values are disabled on this executor"
-		end
-	end
-	collectNested("debug", "getprotos")
-end)
-
-test("debug.getstack", {}, function()
-	local _ = "a" .. "b"
-	assert(debug.getstack(1, 1) == "ab", "The first item in the stack should be 'ab'")
-	assert(debug.getstack(1)[1] == "ab", "The first item in the stack table should be 'ab'")
-	collectNested("debug", "getstack")
-end)
-
-test("debug.getupvalue", {}, function()
-	local upvalue = function() end
-	local function test()
-		print(upvalue)
-	end
-	assert(debug.getupvalue(test, 1) == upvalue, "Unexpected value returned from debug.getupvalue")
-	collectNested("debug", "getupvalue")
-end)
-
-test("debug.getupvalues", {}, function()
-	local upvalue = function() end
-	local function test()
-		print(upvalue)
-	end
-	local upvalues = debug.getupvalues(test)
-	assert(upvalues[1] == upvalue, "Unexpected value returned from debug.getupvalues")
-	collectNested("debug", "getupvalues")
-end)
-
-test("debug.setconstant", {}, function()
-	local function test()
-		return "fail"
-	end
-	debug.setconstant(test, 1, "success")
-	assert(test() == "success", "debug.setconstant did not set the first constant")
-	collectNested("debug", "setconstant")
-end)
-
-test("debug.setstack", {}, function()
-	local function test()
-		return "fail", debug.setstack(1, 1, "success")
-	end
-	assert(test() == "success", "debug.setstack did not set the first stack item")
-	collectNested("debug", "setstack")
-end)
-
-test("debug.setupvalue", {}, function()
-	local function upvalue()
-		return "fail"
-	end
-	local function test()
-		return upvalue()
-	end
-	debug.setupvalue(test, 1, function()
-		return "success"
-	end)
-	assert(test() == "success", "debug.setupvalue did not set the first upvalue")
-	collectNested("debug", "setupvalue")
-end)
-
--- Filesystem
-
-if isfolder and makefolder and delfolder then
-	if isfolder(".tests") then
-		delfolder(".tests")
-	end
-	makefolder(".tests")
-end
-
-test("readfile", {}, function()
-	writefile(".tests/readfile.txt", "success")
-	assert(readfile(".tests/readfile.txt") == "success", "Did not return the contents of the file")
-end)
-
-test("listfiles", {}, function()
-	makefolder(".tests/listfiles")
-	writefile(".tests/listfiles/test_1.txt", "success")
-	writefile(".tests/listfiles/test_2.txt", "success")
-	local files = listfiles(".tests/listfiles")
-	assert(#files == 2, "Did not return the correct number of files")
-	assert(isfile(files[1]), "Did not return a file path")
-	assert(readfile(files[1]) == "success", "Did not return the correct files")
-	makefolder(".tests/listfiles_2")
-	makefolder(".tests/listfiles_2/test_1")
-	makefolder(".tests/listfiles_2/test_2")
-	local folders = listfiles(".tests/listfiles_2")
-	assert(#folders == 2, "Did not return the correct number of folders")
-	assert(isfolder(folders[1]), "Did not return a folder path")
-end)
-
-test("writefile", {}, function()
-	writefile(".tests/writefile.txt", "success")
-	assert(readfile(".tests/writefile.txt") == "success", "Did not write the file")
-	local requiresFileExt = pcall(function()
-		writefile(".tests/writefile", "success")
-		assert(isfile(".tests/writefile.txt"))
-	end)
-	if not requiresFileExt then
-		return "This executor requires a file extension in writefile"
-	end
-end)
-
-test("makefolder", {}, function()
-	makefolder(".tests/makefolder")
-	assert(isfolder(".tests/makefolder"), "Did not create the folder")
-end)
-
-test("appendfile", {}, function()
-	writefile(".tests/appendfile.txt", "su")
-	appendfile(".tests/appendfile.txt", "cce")
-	appendfile(".tests/appendfile.txt", "ss")
-	assert(readfile(".tests/appendfile.txt") == "success", "Did not append the file")
-end)
-
-test("isfile", {}, function()
-	writefile(".tests/isfile.txt", "success")
-	assert(isfile(".tests/isfile.txt") == true, "Did not return true for a file")
-	assert(isfile(".tests") == false, "Did not return false for a folder")
-	assert(isfile(".tests/doesnotexist.exe") == false, "Did not return false for a nonexistent path (got " .. tostring(isfile(".tests/doesnotexist.exe")) .. ")")
-end)
-
-test("isfolder", {}, function()
-	assert(isfolder(".tests") == true, "Did not return false for a folder")
-	assert(isfolder(".tests/doesnotexist.exe") == false, "Did not return false for a nonexistent path (got " .. tostring(isfolder(".tests/doesnotexist.exe")) .. ")")
-end)
-
-test("delfolder", {}, function()
-	makefolder(".tests/delfolder")
-	delfolder(".tests/delfolder")
-	assert(isfolder(".tests/delfolder") == false, "Failed to delete folder (isfolder = " .. tostring(isfolder(".tests/delfolder")) .. ")")
-end)
-
-test("delfile", {}, function()
-	writefile(".tests/delfile.txt", "Hello, world!")
-	delfile(".tests/delfile.txt")
-	assert(isfile(".tests/delfile.txt") == false, "Failed to delete file (isfile = " .. tostring(isfile(".tests/delfile.txt")) .. ")")
-end)
-
-test("loadfile", {}, function()
-	writefile(".tests/loadfile.txt", "return ... + 1")
-	assert(assert(loadfile(".tests/loadfile.txt"))(1) == 2, "Failed to load a file with arguments")
-	writefile(".tests/loadfile.txt", "f")
-	local callback, err = loadfile(".tests/loadfile.txt")
-	assert(err and not callback, "Did not return an error message for a compiler error")
-end)
-
-test("dofile", {})
-
--- Input
-
-test("isrbxactive", {"isgameactive"}, function()
-	assert(type(isrbxactive()) == "boolean", "Did not return a boolean value")
-end)
-
-test("mouse1click", {})
-
-test("mouse1press", {})
-
-test("mouse1release", {})
-
-test("mouse2click", {})
-
-test("mouse2press", {})
-
-test("mouse2release", {})
-
-test("mousemoveabs", {})
-
-test("mousemoverel", {})
-
-test("mousescroll", {})
-
--- Instances
-
-test("fireclickdetector", {}, function()
-	local detector = Instance.new("ClickDetector")
-	fireclickdetector(detector, 50, "MouseHoverEnter")
-end)
-
-test("getcallbackvalue", {}, function()
-	local bindable = Instance.new("BindableFunction")
-	local function test()
-	end
-	bindable.OnInvoke = test
-	assert(getcallbackvalue(bindable, "OnInvoke") == test, "Did not return the correct value")
-end)
-
-test("getconnections", {}, function()
-	local types = {
-		Enabled = "boolean",
-		ForeignState = "boolean",
-		LuaConnection = "boolean",
-		Function = "function",
-		Thread = "thread",
-		Fire = "function",
-		Defer = "function",
-		Disconnect = "function",
-		Disable = "function",
-		Enable = "function",
-	}
-	local bindable = Instance.new("BindableEvent")
-	bindable.Event:Connect(function() end)
-	local connection = getconnections(bindable.Event)[1]
-	for k, v in pairs(types) do
-		assert(connection[k] ~= nil, "Did not return a table with a '" .. k .. "' field")
-		assert(type(connection[k]) == v, "Did not return a table with " .. k .. " as a " .. v .. " (got " .. type(connection[k]) .. ")")
-	end
-end)
-
-test("getcustomasset", {}, function()
-	writefile(".tests/getcustomasset.txt", "success")
-	local contentId = getcustomasset(".tests/getcustomasset.txt")
-	assert(type(contentId) == "string", "Did not return a string")
-	assert(#contentId > 0, "Returned an empty string")
-	assert(string.match(contentId, "rbxasset://") == "rbxasset://", "Did not return an rbxasset url")
-end)
-
-test("gethiddenproperty", {}, function()
-	local fire = Instance.new("Fire")
-	local property, isHidden = gethiddenproperty(fire, "size_xml")
-	assert(property == 5, "Did not return the correct value")
-	assert(isHidden == true, "Did not return whether the property was hidden")
-end)
-
-test("sethiddenproperty", {}, function()
-	local fire = Instance.new("Fire")
-	local hidden = sethiddenproperty(fire, "size_xml", 10)
-	assert(hidden, "Did not return true for the hidden property")
-	assert(gethiddenproperty(fire, "size_xml") == 10, "Did not set the hidden property")
-end)
-
-test("gethui", {}, function()
-	assert(typeof(gethui()) == "Instance", "Did not return an Instance")
-end)
-
-test("getinstances", {}, function()
-	assert(getinstances()[1]:IsA("Instance"), "The first value is not an Instance")
-end)
-
-test("getnilinstances", {}, function()
-	assert(getnilinstances()[1]:IsA("Instance"), "The first value is not an Instance")
-	assert(getnilinstances()[1].Parent == nil, "The first value is not parented to nil")
-end)
-
-test("isscriptable", {}, function()
-	local fire = Instance.new("Fire")
-	assert(isscriptable(fire, "size_xml") == false, "Did not return false for a non-scriptable property (size_xml)")
-	assert(isscriptable(fire, "Size") == true, "Did not return true for a scriptable property (Size)")
-end)
-
-test("setscriptable", {}, function()
-	local fire = Instance.new("Fire")
-	local wasScriptable = setscriptable(fire, "size_xml", true)
-	assert(wasScriptable == false, "Did not return false for a non-scriptable property (size_xml)")
-	assert(isscriptable(fire, "size_xml") == true, "Did not set the scriptable property")
-	fire = Instance.new("Fire")
-	assert(isscriptable(fire, "size_xml") == false, "⚠️⚠️ setscriptable persists between unique instances ⚠️⚠️")
-end)
-
-test("setrbxclipboard", {})
-
--- Metatable
-
-test("getrawmetatable", {}, function()
-	local metatable = { __metatable = "Locked!" }
-	local object = setmetatable({}, metatable)
-	assert(getrawmetatable(object) == metatable, "Did not return the metatable")
-end)
-
-test("hookmetamethod", {}, function()
-	local object = setmetatable({}, { __index = newcclosure(function() return false end), __metatable = "Locked!" })
-	local ref = hookmetamethod(object, "__index", function() return true end)
-	assert(object.test == true, "Failed to hook a metamethod and change the return value")
-	assert(ref() == false, "Did not return the original function")
-end)
-
-test("getnamecallmethod", {}, function()
-	local method
-	local ref
-	ref = hookmetamethod(game, "__namecall", function(...)
-		if not method then
-			method = getnamecallmethod()
-		end
-		return ref(...)
-	end)
-	game:GetService("Lighting")
-	assert(method == "GetService", "Did not get the correct method (GetService)")
-end)
-
-test("isreadonly", {}, function()
-	local object = {}
-	table.freeze(object)
-	assert(isreadonly(object), "Did not return true for a read-only table")
-end)
-
-test("setrawmetatable", {}, function()
-	local object = setmetatable({}, { __index = function() return false end, __metatable = "Locked!" })
-	local objectReturned = setrawmetatable(object, { __index = function() return true end })
-	assert(object, "Did not return the original object")
-	assert(object.test == true, "Failed to change the metatable")
-	if objectReturned then
-		return objectReturned == object and "Returned the original object" or "Did not return the original object"
-	end
-end)
-
-test("setreadonly", {}, function()
-	local object = { success = false }
-	table.freeze(object)
-	setreadonly(object, false)
-	object.success = true
-	assert(object.success, "Did not allow the table to be modified")
-end)
-
--- Miscellaneous
-
-test("identifyexecutor", {"getexecutorname"}, function()
-	local name, version = identifyexecutor()
-	assert(type(name) == "string", "Did not return a string for the name")
-	return type(version) == "string" and "Returns version as a string" or "Does not return version"
-end)
-
-test("lz4compress", {}, function()
-	local raw = "Hello, world!"
-	local compressed = lz4compress(raw)
-	assert(type(compressed) == "string", "Compression did not return a string")
-	assert(lz4decompress(compressed, #raw) == raw, "Decompression did not return the original string")
-end)
-
-test("lz4decompress", {}, function()
-	local raw = "Hello, world!"
-	local compressed = lz4compress(raw)
-	assert(type(compressed) == "string", "Compression did not return a string")
-	assert(lz4decompress(compressed, #raw) == raw, "Decompression did not return the original string")
-end)
-
-test("messagebox", {})
-
-test("queue_on_teleport", {"queueonteleport"})
-
-test("request", {"http.request", "http_request"}, function()
-	local response = request({
-		Url = "https://httpbin.org/user-agent",
-		Method = "GET",
-	})
-	assert(type(response) == "table", "Response must be a table")
-	assert(response.StatusCode == 200, "Did not return a 200 status code")
-	local data = game:GetService("HttpService"):JSONDecode(response.Body)
-	assert(type(data) == "table" and type(data["user-agent"]) == "string", "Did not return a table with a user-agent key")
-	return "User-Agent: " .. data["user-agent"]
-end)
-
-test("setclipboard", {"toclipboard"})
-
-test("setfpscap", {}, function()
-	local renderStepped = game:GetService("RunService").RenderStepped
-	local function step()
-		renderStepped:Wait()
-		local sum = 0
-		for _ = 1, 5 do
-			sum += 1 / renderStepped:Wait()
-		end
-		return math.round(sum / 5)
-	end
-	setfpscap(60)
-	local step60 = step()
-	setfpscap(0)
-	local step0 = step()
-	return step60 .. "fps @60 • " .. step0 .. "fps @0"
-end)
-
--- Scripts
-
-test("getgc", {}, function()
-	local gc = getgc()
-	assert(type(gc) == "table", "Did not return a table")
-	assert(#gc > 0, "Did not return a table with any values")
-end)
-
-test("getgenv", {}, function()
-	getgenv().__TEST_GLOBAL = true
-	assert(__TEST_GLOBAL, "Failed to set a global variable")
-	getgenv().__TEST_GLOBAL = nil
-end)
-
-test("getloadedmodules", {}, function()
-	local modules = getloadedmodules()
-	assert(type(modules) == "table", "Did not return a table")
-	assert(#modules > 0, "Did not return a table with any values")
-	assert(typeof(modules[1]) == "Instance", "First value is not an Instance")
-	assert(modules[1]:IsA("ModuleScript"), "First value is not a ModuleScript")
-end)
-
-test("getrenv", {}, function()
-	assert(_G ~= getrenv()._G, "The variable _G in the executor is identical to _G in the game")
-end)
-
-test("getrunningscripts", {}, function()
-	local scripts = getrunningscripts()
-	assert(type(scripts) == "table", "Did not return a table")
-	assert(#scripts > 0, "Did not return a table with any values")
-	assert(typeof(scripts[1]) == "Instance", "First value is not an Instance")
-	assert(scripts[1]:IsA("ModuleScript") or scripts[1]:IsA("LocalScript"), "First value is not a ModuleScript or LocalScript")
-end)
-
-test("getscriptbytecode", {"dumpstring"}, function()
-	local animate = game:GetService("Players").LocalPlayer.Character.Animate
-	local bytecode = getscriptbytecode(animate)
-	assert(type(bytecode) == "string", "Did not return a string for Character.Animate (a " .. animate.ClassName .. ")")
-end)
-
-test("getscripthash", {}, function()
-	local animate = game:GetService("Players").LocalPlayer.Character.Animate:Clone()
-	local hash = getscripthash(animate)
-	local source = animate.Source
-	animate.Source = "print('Hello, world!')"
-	task.defer(function()
-		animate.Source = source
-	end)
-	local newHash = getscripthash(animate)
-	assert(hash ~= newHash, "Did not return a different hash for a modified script")
-	assert(newHash == getscripthash(animate), "Did not return the same hash for a script with the same source")
-end)
-
-test("getscripts", {}, function()
-	local scripts = getscripts()
-	assert(type(scripts) == "table", "Did not return a table")
-	assert(#scripts > 0, "Did not return a table with any values")
-	assert(typeof(scripts[1]) == "Instance", "First value is not an Instance")
-	assert(scripts[1]:IsA("ModuleScript") or scripts[1]:IsA("LocalScript"), "First value is not a ModuleScript or LocalScript")
-end)
-
-test("getsenv", {}, function()
-	local animate = game:GetService("Players").LocalPlayer.Character.Animate
-	local env = getsenv(animate)
-	assert(type(env) == "table", "Did not return a table for Character.Animate (a " .. animate.ClassName .. ")")
-	assert(env.script == animate, "The script global is not identical to Character.Animate")
-end)
-
-test("getthreadidentity", {"getidentity", "getthreadcontext"}, function()
-	assert(type(getthreadidentity()) == "number", "Did not return a number")
-end)
-
-test("setthreadidentity", {"setidentity", "setthreadcontext"}, function()
-	setthreadidentity(3)
-	assert(getthreadidentity() == 3, "Did not set the thread identity")
-end)
-
--- Drawing
-
-test("Drawing", {})
-
-test("Drawing.new", {}, function()
-	local drawing = Drawing.new("Square")
-	drawing.Visible = false
-	local canDestroy = pcall(function()
-		drawing:Destroy()
-	end)
-	assert(canDestroy, "Drawing:Destroy() should not throw an error")
-	collectNested("Drawing", "new")
-end)
-
-test("Drawing.Fonts", {}, function()
-	assert(Drawing.Fonts.UI == 0, "Did not return the correct id for UI")
-	assert(Drawing.Fonts.System == 1, "Did not return the correct id for System")
-	assert(Drawing.Fonts.Plex == 2, "Did not return the correct id for Plex")
-	assert(Drawing.Fonts.Monospace == 3, "Did not return the correct id for Monospace")
-	if not UNC_ENV.Drawing then
-		UNC_ENV.Drawing = {}
-	end
-	UNC_ENV.Drawing.Fonts = Drawing.Fonts
-end)
-
-test("isrenderobj", {}, function()
-	local drawing = Drawing.new("Image")
-	drawing.Visible = true
-	assert(isrenderobj(drawing) == true, "Did not return true for an Image")
-	assert(isrenderobj(newproxy()) == false, "Did not return false for a blank table")
-end)
-
-test("getrenderproperty", {}, function()
-	local drawing = Drawing.new("Image")
-	drawing.Visible = true
-	assert(type(getrenderproperty(drawing, "Visible")) == "boolean", "Did not return a boolean value for Image.Visible")
-	local success, result = pcall(function()
-		return getrenderproperty(drawing, "Color")
-	end)
-	if not success or not result then
-		return "Image.Color is not supported"
-	end
-end)
-
-test("setrenderproperty", {}, function()
-	local drawing = Drawing.new("Square")
-	drawing.Visible = true
-	setrenderproperty(drawing, "Visible", false)
-	assert(drawing.Visible == false, "Did not set the value for Square.Visible")
-end)
-
-test("cleardrawcache", {}, function()
-	cleardrawcache()
-end)
-
--- WebSocket
-
-test("WebSocket", {})
-
-test("WebSocket.connect", {}, function()
-	local types = {
-		Send = "function",
-		Close = "function",
-		OnMessage = {"table", "userdata"},
-		OnClose = {"table", "userdata"},
-	}
-	local ws = WebSocket.connect("ws://echo.websocket.events")
-	assert(type(ws) == "table" or type(ws) == "userdata", "Did not return a table or userdata")
-	for k, v in pairs(types) do
-		if type(v) == "table" then
-			assert(table.find(v, type(ws[k])), "Did not return a " .. table.concat(v, ", ") .. " for " .. k .. " (a " .. type(ws[k]) .. ")")
-		else
-			assert(type(ws[k]) == v, "Did not return a " .. v .. " for " .. k .. " (a " .. type(ws[k]) .. ")")
-		end
-	end
-	ws:Close()
-	collectNested("WebSocket", "connect")
-end)
-
--- Wait for all tests to complete
-task.wait(1)
-
--- Collect Drawing global if available
-if Drawing then
-	if not UNC_ENV.Drawing then
-		UNC_ENV.Drawing = {}
-	end
-	UNC_ENV.Drawing.new = Drawing.new
-	UNC_ENV.Drawing.Fonts = Drawing.Fonts
-end
-
--- Collect WebSocket global if available
-if WebSocket then
-	if not UNC_ENV.WebSocket then
-		UNC_ENV.WebSocket = {}
-	end
-	UNC_ENV.WebSocket.connect = WebSocket.connect
-end
-
--- Calculate final stats
-local rate = math.round(passes / (passes + fails) * 100)
-
--- Return the UNC environment
-return {
-	env = UNC_ENV,
-	passes = passes,
-	fails = fails,
-	undefined = undefined,
-	rate = rate,
-	report = table.concat(reportLines, "\n")
+print("[Connector] Connector initialized, waiting for MCP server...")
+
+--// Dangerous UNC functions that can crash if misused \\--
+-- These are excluded from automatic injection to prevent instability
+local UNC_BLACKLIST = {
+    "hookfunction",
+    "replaceclosure",
+    "hookmetamethod",
+    "setreadonly",
+    "setrawmetatable",
+    -- Note: setthreadidentity is NOT blacklisted anymore since we need it for thread context
 }
+
+--// Helper to inject UNC functions (excluding blacklisted ones) \\--
+local function injectUNC(env)
+    if not UNC or not UNC.env then
+        return
+    end
+
+    for k, v in pairs(UNC.env) do
+        -- Skip blacklisted dangerous functions
+        local isBlacklisted = false
+        for _, blacklisted in ipairs(UNC_BLACKLIST) do
+            if k == blacklisted then
+                isBlacklisted = true
+                break
+            end
+        end
+
+        if not isBlacklisted then
+            env[k] = v
+        end
+    end
+end
+
+--// Helper to set thread identity if available \\--
+local function setThreadIdentity(identity)
+    -- Try various setthreadidentity aliases
+    local setters = {"setthreadidentity", "setidentity", "setthreadcontext"}
+    local oldIdentity
+
+    for _, setterName in ipairs(setters) do
+        local setter = getfenv()[setterName]
+        if type(setter) == "function" then
+            -- Try to get old identity first
+            local getter = getfenv()["getthreadidentity"] or getfenv()["getidentity"] or getfenv()["getthreadcontext"]
+            if type(getter) == "function" then
+                oldIdentity = getter()
+            end
+
+            local success, err = pcall(setter, identity)
+            if success then
+                return oldIdentity, true
+            end
+        end
+    end
+
+    return nil, false
+end
+
+--// Helper to restore thread identity \\--
+local function restoreThreadIdentity(identity)
+    if identity then
+        local setters = {"setthreadidentity", "setidentity", "setthreadcontext"}
+        for _, setterName in ipairs(setters) do
+            local setter = getfenv()[setterName]
+            if type(setter) == "function" then
+                pcall(setter, identity)
+                break
+            end
+        end
+    end
+end
+
+--// Functions \\--
+local LuaEncode = loadstring(game:HttpGet("https://raw.githubusercontent.com/chadhyatt/LuaEncode/refs/heads/master/src/LuaEncode.lua"))()
+local cloneref = cloneref or function(x) return x end
+
+--// Safe encoding helper to prevent crashes from Instances/circular references \\--
+local seenTables = {}
+local function safeSanitize(value, depth)
+    depth = depth or 0
+    if depth > 100 then
+        return "<max_depth>"
+    end
+
+    local valueType = typeof(value)
+
+    -- Handle problematic types
+    if valueType == "Instance" then
+        return string.format("<Instance: %s>", value:GetFullName())
+    end
+
+    if valueType == "userdata" then
+        return "<userdata>"
+    end
+
+    if valueType == "function" then
+        return "<function>"
+    end
+
+    if valueType == "thread" then
+        return "<thread>"
+    end
+
+    if valueType == "table" then
+        -- Check for circular references
+        if seenTables[value] then
+            return "<circular>"
+        end
+        seenTables[value] = true
+
+        local result = {}
+        for k, v in pairs(value) do
+            -- Only include simple keys to avoid issues
+            local keyType = typeof(k)
+            if keyType == "string" or keyType == "number" or keyType == "boolean" then
+                result[k] = safeSanitize(v, depth + 1)
+            end
+        end
+
+        seenTables[value] = nil
+        return result
+    end
+
+    -- Return primitive types as-is
+    return value
+end
+
+local function safeEncode(value)
+    -- Reset seen tables for each encode call
+    seenTables = {}
+
+    local sanitized = safeSanitize(value)
+
+    local success, encoded = pcall(LuaEncode, sanitized, { Prettify = true })
+    if success then
+        return encoded
+    else
+        -- Ultimate fallback
+        return string.format("\"<encoding error: %s>\"", tostring(encoded))
+    end
+end
+
+--// Get the best loadstring for this executor \\--
+-- UNC executors put their loadstring in getgenv() that inherits globals
+local function getLoadstring()
+    local genv = getgenv and getgenv()
+    if genv and genv.loadstring then
+        return genv.loadstring
+    end
+    return loadstring
+end
+
+local execLoadstring = getLoadstring()
+
+--// Services \\--
+local RobloxReplicatedStorage = cloneref(game:GetService("RobloxReplicatedStorage"))
+local MarketplaceService = cloneref(game:GetService("MarketplaceService"))
+local HttpService = cloneref(game:GetService("HttpService"))
+local LogService = cloneref(game:GetService("LogService"))
+
+--// Compatibility Check \\--
+local WebSocketAvailable = (
+    typeof(WebSocket) ~= "nil" and
+    typeof(WebSocket.connect) == "function"
+) and (getgenv().DisableWebSocket ~= true)
+
+--// Base Bridge Class \\--
+local BaseBridge = {}; do
+    BaseBridge.__index = BaseBridge
+
+    function BaseBridge:BindToType(type, callback)
+        self.Callbacks[type] = callback
+    end
+
+    function BaseBridge:HandleMessage(data)
+        if self.Callbacks[data.type] then
+            local success, result = pcall(function()
+                return self.Callbacks[data.type](data)
+            end)
+
+            if success and result == nil then
+                return nil
+            end
+
+            return self:FormatResponse(result, data.id, not success)
+        end
+        return nil
+    end
+
+    function BaseBridge:FormatResponse(message, id, isError)
+        if isError then
+            return {
+                error = tostring(message),
+                success = false,
+                id = id
+            }
+        end
+
+        local output = message
+        if typeof(output) ~= "table" then
+            output = { output }
+        end
+
+        -- Use safe encoding to handle Instances, circular refs, and other problematic types
+        local encoded = safeEncode(output)
+
+        return {
+            output = encoded,
+            success = true,
+            id = id
+        }
+    end
+
+    function BaseBridge:IsAlive()
+        local success, result = pcall(function()
+            local response
+            local thread = task.spawn(function()
+                local success, data = pcall(request, {
+                    Url = "http://" .. BridgeURL,
+                    Method = "GET"
+                })
+
+                if success then
+                    response = data
+                end
+            end)
+
+            local start = os.clock()
+            repeat task.wait() until response ~= nil or os.clock() - start > 5
+
+            if response == nil then
+                task.cancel(thread)
+                return false
+            end
+
+            -- 426 = Upgrade Required (WebSocket), 200 = HTTP mode
+            if response.StatusCode == 426 or response.StatusCode == 200 then
+                return true
+            end
+
+            return false
+        end)
+
+        if not success then
+            return false
+        end
+
+        return result
+    end
+end
+
+--// WebSocket Bridge \\--
+local WebSocketBridge = setmetatable({}, {__index = BaseBridge}); do
+    WebSocketBridge.__index = WebSocketBridge
+
+    function WebSocketBridge.new()
+        local self = setmetatable({}, WebSocketBridge)
+
+        --// Yield until the server is alive \\--
+        while not self:IsAlive() do
+            task.wait(0.1)
+        end
+
+        --// Connect to the server \\--
+        self.WebSocket = WebSocket.connect("ws://" .. BridgeURL)
+        self.Connected = true
+        self.Callbacks = {}
+        self.AliveThread = task.spawn(function()
+            while task.wait(1) do
+                if self:IsAlive() or not self.Connected then
+                    continue
+                end
+
+                self.Connected = false
+                break
+            end
+
+            pcall(function()
+                self.WebSocket:Close()
+            end)
+        end)
+
+        --// On Message \\--
+        self.WebSocket.OnMessage:Connect(function(message)
+            local success, data = pcall(function()
+                return HttpService:JSONDecode(message)
+            end)
+            if not success then
+                return
+            end
+            local response = self:HandleMessage(data)
+            if response then
+                self.WebSocket:Send(HttpService:JSONEncode(response))
+            end
+        end)
+
+        --// On Close \\--
+        self.WebSocket.OnClose:Connect(function()
+            self.Connected = false
+        end)
+
+        return self
+    end
+
+    function WebSocketBridge:WaitForDisconnect()
+        while self.Connected do
+            task.wait(0.1)
+        end
+    end
+end
+
+--// HTTP Polling Bridge \\--
+local HTTPBridge = setmetatable({}, {__index = BaseBridge}); do
+    HTTPBridge.__index = HTTPBridge
+
+    function HTTPBridge.new()
+        local self = setmetatable({}, HTTPBridge)
+
+        --// Yield until the server is alive \\--
+        while not self:IsAlive() do
+            task.wait(0.1)
+        end
+
+        self.Connected = true
+        self.Callbacks = {}
+        self.PollInterval = 0.1
+
+        --// Start polling thread \\--
+        self.PollThread = task.spawn(function()
+            local consecutiveFailures = 0
+
+            while self.Connected do
+                local success, _ = pcall(function()
+                    local response = request({
+                        Url = "http://" .. BridgeURL .. "/poll",
+                        Method = "GET"
+                    })
+
+                    --// Server might be down \\--
+                    if response.StatusCode ~= 204 and response.StatusCode ~= 200 then
+                        consecutiveFailures += 1
+                        if consecutiveFailures >= 3 then
+                            self.Connected = false
+                        end
+
+                        return
+                    end
+
+                    consecutiveFailures = 0
+
+                    --// Handle response \\--
+                    if response.Body and response.Body ~= "" then
+                        local data = HttpService:JSONDecode(response.Body)
+                        if data == nil or data.type == nil then return end
+
+                        local result = self:HandleMessage(data)
+                        if result == nil then return end
+
+                        --// Send response back \\--
+                        request({
+                            Url = "http://" .. BridgeURL .. "/respond",
+                            Method = "POST",
+                            Headers = {
+                                ["Content-Type"] = "application/json"
+                            },
+                            Body = HttpService:JSONEncode(result)
+                        })
+                    end
+                end)
+
+                if not success then
+                    consecutiveFailures += 1
+                    if consecutiveFailures >= 3 then
+                        self.Connected = false
+                    end
+                end
+
+                task.wait(self.PollInterval)
+            end
+        end)
+
+        return self
+    end
+
+    function HTTPBridge:WaitForDisconnect()
+        while self.Connected do
+            task.wait(0.1)
+        end
+    end
+end
+
+--// Create Bridge \\--
+local function CreateBridge()
+    if WebSocketAvailable then
+        local success, bridge = pcall(function()
+            return WebSocketBridge.new()
+        end)
+
+        if success then
+            return bridge
+        end
+    end
+
+    return HTTPBridge.new()
+end
+
+--// Main Loop \\--
+while true do
+    local Bridge = CreateBridge()
+
+    Bridge:BindToType("execute", function(data)
+        local fn, err = execLoadstring(data.source)
+        if not fn then
+            return { error = tostring(err) }
+        end
+
+        -- Set thread identity if specified and available
+        local threadContext = data.threadContext or 8
+        local oldIdentity, identitySet = setThreadIdentity(threadContext)
+
+        -- Inject UNC functions into executed code (excluding dangerous ones)
+        -- Use executor's environment (getfenv()) for UNC functions, fall back to Roblox's global (getfenv(0))
+        local executorEnv = getfenv() or getfenv(0)
+        local robloxEnv = getfenv(0)
+        local env = setmetatable({}, {
+            __index = function(_, k)
+                -- Check injected env first, then executor env, then Roblox env
+                return rawget(env, k) or executorEnv[k] or robloxEnv[k]
+            end
+        })
+        injectUNC(env)
+        setfenv(fn, env)
+
+        local success, execErr = pcall(fn)
+
+        -- Restore old identity if we changed it
+        if identitySet then
+            restoreThreadIdentity(oldIdentity)
+        end
+
+        if not success then
+            return { error = tostring(execErr) }
+        end
+    end)
+
+    Bridge:BindToType("get-console-output", function(data)
+        local limit = data.limit or 50
+        local logsOrder = data.logsOrder or "NewestFirst"
+
+        local logs = LogService:GetLogHistory()
+        local results = {}
+
+        if logsOrder == "NewestFirst" then
+            for i = #logs, 1, -1 do
+                if #results >= limit then break end
+                table.insert(results, logs[i])
+            end
+        else
+            for _, log in logs do
+                if #results >= limit then break end
+                table.insert(results, log)
+            end
+        end
+
+        return { count = #LogService:GetLogHistory(), limited = #LogService:GetLogHistory() > limit, results = results }
+    end)
+
+    Bridge:BindToType("get-data-by-code", function(data)
+        local fn, err = execLoadstring(data.source)
+        if not fn then
+            return { error = tostring(err) }
+        end
+
+        -- Set thread identity if specified and available
+        local threadContext = data.threadContext or 8
+        local oldIdentity, identitySet = setThreadIdentity(threadContext)
+
+        -- Inject UNC functions into executed code (excluding dangerous ones)
+        -- Use executor's environment (getfenv()) for UNC functions, fall back to Roblox's global (getfenv(0))
+        local executorEnv = getfenv() or getfenv(0)
+        local robloxEnv = getfenv(0)
+        local env = setmetatable({}, {
+            __index = function(_, k)
+                -- Check injected env first, then executor env, then Roblox env
+                return rawget(env, k) or executorEnv[k] or robloxEnv[k]
+            end
+        })
+        injectUNC(env)
+        setfenv(fn, env)
+
+        -- Execute and capture return values directly
+        local results
+        local error_msg
+
+        local function execute()
+            results = { fn() }
+        end
+
+        local success, err = xpcall(execute, function(msg)
+            error_msg = tostring(msg)
+        end)
+
+        -- Restore old identity if we changed it
+        if identitySet then
+            restoreThreadIdentity(oldIdentity)
+        end
+
+        if not success then
+            return { error = error_msg or tostring(err) }
+        end
+
+        return results
+    end)
+
+    Bridge:BindToType("search-instances", function(data)
+        local fn, err = execLoadstring("return " .. data.root)
+        if not fn then
+            return { error = tostring(err) }
+        end
+
+        -- Inject UNC functions into executed code (excluding dangerous ones)
+        -- Use executor's environment (getfenv()) for UNC functions, fall back to Roblox's global (getfenv(0))
+        local executorEnv = getfenv() or getfenv(0)
+        local robloxEnv = getfenv(0)
+        local env = setmetatable({}, {
+            __index = function(_, k)
+                -- Check injected env first, then executor env, then Roblox env
+                return rawget(env, k) or executorEnv[k] or robloxEnv[k]
+            end
+        })
+        injectUNC(env)
+        setfenv(fn, env)
+
+        local rootInstance = fn()
+
+        -- Check if QueryDescendants exists (it's not a built-in Roblox method)
+        if not rootInstance.QueryDescendants then
+            return { error = "QueryDescendants method not found. Is the selector library loaded?" }
+        end
+
+        local instances = rootInstance:QueryDescendants(data.selector)
+
+        local limit = data.limit or 50
+        local results = {}
+
+        for i, instance in instances do
+            if i > limit then break end
+
+            local debugId = "N/A"
+            pcall(function()
+                debugId = instance:GetDebugId()
+            end)
+
+            table.insert(results, {
+                Name = instance.Name,
+                ClassName = instance.ClassName,
+                InstancePath = instance,
+                DebugId = debugId
+            })
+        end
+
+        return {
+            count = #instances,
+            limited = #instances > limit,
+            results = results
+        }
+    end)
+
+    Bridge:BindToType("get-game-info", function(data)
+        local success, productInfo = pcall(function()
+            return MarketplaceService:GetProductInfo(game.PlaceId)
+        end)
+
+        local serverType = "Unknown"
+        pcall(function()
+            serverType = RobloxReplicatedStorage.GetServerType:InvokeServer()
+        end)
+
+        return {
+            PlaceId = game.PlaceId,
+            GameId = game.GameId,
+            PlaceVersion = game.PlaceVersion,
+            PlaceName = productInfo and productInfo.Name or "Unknown",
+            PlaceDescription = productInfo and productInfo.Description or "",
+            Creator = productInfo and productInfo.Creator and productInfo.Creator.Name or "Unknown",
+            CreatorType = productInfo and productInfo.Creator and tostring(productInfo.Creator.CreatorType) or "Unknown",
+            CreatorId = productInfo and productInfo.Creator and productInfo.Creator.CreatorTargetId or 0,
+            JobId = game.JobId,
+            ServerType = serverType
+        }
+    end)
+
+    Bridge:WaitForDisconnect()
+end
